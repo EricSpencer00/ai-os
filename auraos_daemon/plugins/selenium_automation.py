@@ -4,10 +4,11 @@ Browser automation using Selenium WebDriver
 """
 import os
 import json
-import requests
 import re
 import logging
 from flask import jsonify
+from core.config import load_config
+from core.llm_router import extract_script, get_router
 from selenium import webdriver
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
@@ -21,21 +22,7 @@ from webdriver_manager.firefox import GeckoDriverManager
 from selenium.webdriver.chrome.service import Service as ChromeService
 from selenium.webdriver.firefox.service import Service as FirefoxService
 
-# Load config
-BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
-try:
-    with open(CONFIG_PATH, "r") as f:
-        config = json.load(f)
-    GROQ_API_KEY = config.get("GROQ_API_KEY")
-    GROQ_API_URL = "https://api.groq.com/openai/v1/chat/completions"
-    GROQ_MODEL = "llama3-70b-8192"
-    SELENIUM_CONFIG = config.get("PLUGINS", {}).get("selenium_automation", {})
-except Exception:
-    GROQ_API_KEY = None
-    GROQ_API_URL = None
-    GROQ_MODEL = None
-    SELENIUM_CONFIG = {}
+SELENIUM_CONFIG = load_config().get("PLUGINS", {}).get("selenium_automation", {})
 
 DOWNLOADS_DIR = os.path.expanduser('~/Downloads')
 
@@ -161,9 +148,6 @@ class Plugin:
     
     def _generate_llm_script(self, intent):
         """Use LLM to generate complex automation script"""
-        if not GROQ_API_KEY:
-            return jsonify({"error": "Groq API key not configured"}), 500
-        
         system_prompt = """You are a browser automation expert. Generate a JSON script for Selenium automation.
 The script should be a JSON object with these fields:
 - action: one of [navigate, click, input, screenshot, search, custom]
@@ -185,32 +169,15 @@ Example:
 
 Return ONLY the JSON, no explanation."""
 
-        payload = {
-            "model": GROQ_MODEL,
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": intent}
-            ],
-            "temperature": 0.1
-        }
-        
-        headers = {
-            "Authorization": f"Bearer {GROQ_API_KEY}",
-            "Content-Type": "application/json"
-        }
-        
+        result = get_router().route(intent, {"system_prompt": system_prompt})
+        if not result["success"]:
+            return jsonify({"error": f"Failed to generate script: {result['error']}"}), 503
+        script = extract_script(result["response"])
         try:
-            response = requests.post(GROQ_API_URL, headers=headers, json=payload, timeout=30)
-            response.raise_for_status()
-            script_json = response.json()["choices"][0]["message"]["content"]
-            # Clean up code blocks if present
-            script_json = re.sub(r'```json\n?', '', script_json)
-            script_json = re.sub(r'```\n?', '', script_json)
-            
-            return jsonify({"script_type": "selenium", "script": script_json.strip()}), 200
-        except Exception as e:
-            logging.error(f"Error generating Selenium script: {e}")
-            return jsonify({"error": f"Failed to generate script: {e}"}), 500
+            json.loads(script)
+        except ValueError:
+            return jsonify({"error": "The model did not return valid JSON", "raw": result["response"]}), 502
+        return jsonify({"script_type": "selenium", "script": script}), 200
 
     def execute(self, script, context):
         """Execute Selenium automation script"""

@@ -13,12 +13,13 @@ import base64
 import json
 import math
 import operator
+import re
 import subprocess
 import shutil
 from functools import reduce
 from flask import Flask, request, jsonify, send_file
 import pyautogui
-from PIL import Image, ImageChops
+from PIL import Image, ImageChops, ImageGrab
 import io
 
 # Configure logging
@@ -43,6 +44,15 @@ INFERENCE_SERVER_URL = os.environ.get("AURAOS_INFERENCE_URL", DEFAULT_INFERENCE_
 # PyAutoGUI safety settings
 pyautogui.FAILSAFE = False
 
+def take_screenshot():
+    """Capture the whole screen as an RGB image."""
+    try:
+        return ImageGrab.grab().convert("RGB")
+    except Exception as e:
+        # pyautogui needs gnome-screenshot on Linux, so it is only the fallback
+        logging.debug(f"ImageGrab failed, trying pyautogui: {e}")
+        return pyautogui.screenshot()
+
 class ScreenMonitor(threading.Thread):
     """Monitors screen for changes and caches screenshots."""
     def __init__(self):
@@ -57,7 +67,7 @@ class ScreenMonitor(threading.Thread):
         logging.info("ScreenMonitor started.")
         while self.running:
             try:
-                img = pyautogui.screenshot()
+                img = take_screenshot()
                 timestamp = int(time.time())
                 
                 if self.last_image:
@@ -135,7 +145,7 @@ class VisionClient:
     - Each object must contain only the allowed keys for its action type.
     - Coordinates must be integers and inside the screen bounds.
 
-    Example output: [{"action": "click", "x": 10, "y": 10}]
+    Example output: [{{"action": "click", "x": 10, "y": 10}}]
     """
         
         payload = {
@@ -339,12 +349,12 @@ def handle_app_installation(query):
         
         package_name = package_map.get(app_name.lower(), app_name.lower())
         
-        # Install via multipass
-        install_cmd = [
-            "multipass", "exec", "auraos-multipass", "--",
-            "sudo", "bash", "-c",
-            f"apt-get update -qq && apt-get install -y {package_name}"
-        ]
+        if not re.fullmatch(r"[a-z0-9][a-z0-9.+-]*", package_name):
+            return jsonify({"error": f"Not a valid package name: {package_name}"}), 400
+        
+        # This agent runs inside the VM, where apt-get is allowed without a password
+        subprocess.run(["sudo", "-n", "apt-get", "update", "-qq"], capture_output=True, timeout=300)
+        install_cmd = ["sudo", "-n", "apt-get", "install", "-y", package_name]
         
         logging.info(f"Running install command: {' '.join(install_cmd)}")
         
@@ -400,7 +410,7 @@ def screenshot():
         filepath = os.path.join(SCREENSHOT_DIR, filename)
         
         # Take screenshot
-        img = pyautogui.screenshot()
+        img = take_screenshot()
         img.save(filepath)
         
         # Return image

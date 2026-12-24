@@ -2,4 +2,10 @@ images/*.img
 *.qcow2
 *.raw
 *.pyc
-auraos_daemon/venv
+auraos_daemon/venv/
+auraos_daemon/config.json
+auraos_daemon/*.log
+auraos_daemon/command_memory.json
+gui_agent.log
+__pycache__/
+.pytest_cache/

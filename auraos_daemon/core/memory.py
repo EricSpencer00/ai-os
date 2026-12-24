@@ -7,12 +7,13 @@ import os
 import time
 from collections import deque
 
+from core.config import state_dir
+
 class Memory:
     def __init__(self, max_items=50):
         self.max_items = max_items
         self.command_history = deque(maxlen=max_items)
-        self.base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        self.memory_file = os.path.join(self.base_dir, "command_memory.json")
+        self.memory_file = os.path.join(state_dir(), "command_memory.json")
         self._load_memory()
     
     def _load_memory(self):

@@ -192,13 +192,13 @@ class KeyManager:
         }
     
     def enable_ollama(self, base_url: str = "http://localhost:11434", 
-                      model: str = "fara-7b", vision_model: str = "fara-7b"):
-        """Enable local Ollama as AI backend with Farà-7B
+                      model: str = "gemma:2b", vision_model: str = "llava:13b"):
+        """Enable local Ollama as AI backend
         
         Args:
             base_url: Ollama server URL
-            model: Default LLM model (fara-7b recommended)
-            vision_model: Vision/image analysis model (fara-7b recommended)
+            model: Text model used to generate commands
+            vision_model: Vision model used for screenshots
         """
         self.keys["providers"]["ollama"] = {
             "keys": [{"key": "local", "added": datetime.now().isoformat()}],
@@ -211,7 +211,7 @@ class KeyManager:
             }
         }
         self._save_keys()
-        print(f"✓ Enabled local Ollama with Farà-7B (model: {model}, vision_model: {vision_model})")
+        print(f"✓ Enabled local Ollama (model: {model}, vision_model: {vision_model})")
     
     def get_ollama_config(self) -> Optional[Dict]:
         """Get Ollama configuration if enabled"""
@@ -292,7 +292,7 @@ def main():
     
     elif command == "enable-ollama":
         model = sys.argv[2] if len(sys.argv) > 2 else "gemma:2b"
-        vision_model = sys.argv[3] if len(sys.argv) > 3 else model
+        vision_model = sys.argv[3] if len(sys.argv) > 3 else "llava:13b"
         km.enable_ollama(model=model, vision_model=vision_model)
     
     else:

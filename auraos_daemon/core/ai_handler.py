@@ -7,9 +7,11 @@ import subprocess
 import json
 import requests
 import os
+import shlex
 import time
 from typing import Dict, List, Optional, Tuple
 from datetime import datetime
+from core.security import ALLOW, BLOCK, check_script
 from core.screen_context import ScreenCaptureManager, ScreenContextDB
 
 logger = logging.getLogger(__name__)
@@ -18,7 +20,7 @@ logger = logging.getLogger(__name__)
 class EnhancedAIHandler:
     """Handles AI task generation, execution, and result reporting"""
     
-    def __init__(self, daemon_config: Dict, daemon_host: str = "localhost", daemon_port: int = 5000):
+    def __init__(self, daemon_config: Dict, daemon_host: str = "localhost", daemon_port: int = 5050):
         self.config = daemon_config
         self.daemon_host = daemon_host
         self.daemon_port = daemon_port
@@ -27,6 +29,12 @@ class EnhancedAIHandler:
         self.execution_log = []
     
     def process_ai_request(self, user_input: str, auto_execute: bool = True) -> Dict:
+        """Process a request and record the result; see _process for the steps."""
+        result = self._process(user_input, auto_execute)
+        self.execution_log.append(result)
+        return result
+
+    def _process(self, user_input: str, auto_execute: bool) -> Dict:
         """
         Process user request through full AI pipeline without confirmation
         
@@ -35,7 +43,7 @@ class EnhancedAIHandler:
         2. Parse user intent with daemon
         3. Generate script via decision engine
         4. Validate output
-        5. Auto-execute (no confirmation) if safe
+        5. Auto-execute if the safety policy allows it without confirmation
         6. Report results
         """
         logger.info(f"Processing AI request: {user_input[:100]}")
@@ -77,6 +85,12 @@ class EnhancedAIHandler:
             })
             result['generated_script'] = generated_script
             result['reasoning'] = reasoning
+            script_type = script_response.get('script_type', 'shell')
+            if script_type != 'shell':
+                # Chat replies and plugin commands are not shell scripts.
+                result['script_type'] = script_type
+                result['status'] = 'completed' if script_type in ('chat', 'info') else 'pending_approval'
+                return result
         except Exception as e:
             logger.error(f"Failed to generate script: {e}")
             result['steps'].append({
@@ -91,6 +105,7 @@ class EnhancedAIHandler:
         try:
             validation = self._validate_script(generated_script, user_input)
             is_safe = validation.get('is_safe', False)
+            needs_approval = validation.get('needs_approval', True)
             safety_notes = validation.get('notes', [])
             
             result['steps'].append({
@@ -116,7 +131,7 @@ class EnhancedAIHandler:
             return result
         
         # Step 4: Execute script (no confirmation needed)
-        if auto_execute and is_safe:
+        if auto_execute and not needs_approval:
             try:
                 execution_result = self._execute_script(generated_script)
                 
@@ -146,8 +161,8 @@ class EnhancedAIHandler:
                     result['steps'].append({
                         'name': 'Post-Execution Validation',
                         'status': 'success',
-                        'output_valid': post_validation.get('is_valid', False),
-                        'suggestions': post_validation.get('suggestions', [])
+                        'output_valid': post_validation.get('valid', False),
+                        'suggestions': post_validation.get('improvements', [])
                     })
                 except Exception as e:
                     logger.error(f"Post-execution validation failed: {e}")
@@ -157,7 +172,7 @@ class EnhancedAIHandler:
                         'error': str(e)
                     })
                 
-                result['status'] = 'completed'
+                result['status'] = 'completed' if execution_result['exit_code'] == 0 else 'failed'
             except Exception as e:
                 logger.error(f"Script execution failed: {e}")
                 result['steps'].append({
@@ -167,7 +182,7 @@ class EnhancedAIHandler:
                 })
                 result['status'] = 'failed'
         else:
-            result['status'] = 'pending_approval' if not auto_execute else 'blocked_safety'
+            result['status'] = 'pending_approval'
         
         return result
     
@@ -201,34 +216,12 @@ class EnhancedAIHandler:
             raise
     
     def _validate_script(self, script: str, intent: str) -> Dict:
-        """Validate script safety"""
-        # Basic safety checks
-        dangerous_patterns = [
-            'rm -rf /',
-            'dd if=/dev/zero',
-            'mkfs',
-            ':(){:|:&};:',  # Fork bomb
-            'chmod 000 /',
-        ]
-        
-        notes = []
-        is_safe = True
-        
-        for pattern in dangerous_patterns:
-            if pattern in script:
-                is_safe = False
-                notes.append(f"Dangerous pattern detected: {pattern}")
-        
-        # Check for common risky operations without safeguards
-        if 'sudo' in script and '--preserve-env' in script:
-            notes.append("Sudo with --preserve-env detected (potential privilege escalation)")
-        
-        if 'eval' in script or '$((' in script:
-            notes.append("Dynamic code execution detected (eval/arithmetic expansion)")
-        
+        """Apply the shared safety policy (core/security.py)"""
+        verdict = check_script(script)
         return {
-            'is_safe': is_safe,
-            'notes': notes
+            'is_safe': verdict.level != BLOCK,
+            'needs_approval': verdict.level != ALLOW,
+            'notes': [verdict.reason] if verdict.reason else []
         }
     
     def _execute_script(self, script: str) -> Dict:
@@ -289,8 +282,8 @@ class EnhancedAIHandler:
         except Exception as e:
             logger.error(f"Output validation failed: {e}")
             return {
-                'is_valid': stderr == '',
-                'suggestions': []
+                'valid': stderr == '',
+                'improvements': []
             }
     
     def _fallback_plan(self, text: str) -> Dict:
@@ -317,7 +310,7 @@ class EnhancedAIHandler:
             script = 'systemctl restart auraos'
             reasoning = 'Detected service restart request'
         else:
-            script = f'echo "Task recognized but not actionable without daemon: {text}"'
+            script = 'echo ' + shlex.quote(f'Task recognized but not actionable without daemon: {text}')
             reasoning = 'No pattern match; would require daemon for proper handling'
         
         return {

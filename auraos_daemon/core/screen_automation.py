@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """AI Screen Automation - Vision-based screen interaction for AuraOS
 
-Uses GPT-4V or Claude-3 to analyze screenshots and determine click coordinates.
+Uses a local or cloud vision model to analyze screenshots and determine click coordinates.
 Integrates with the VM GUI agent to perform automated actions.
 """
 import os
@@ -21,9 +21,9 @@ from core.key_manager import KeyManager
 class ScreenAutomation:
     """AI-powered screen automation using vision models (via local inference server)"""
     
-    def __init__(self, agent_url: str = "http://localhost:8765", 
+    def __init__(self, agent_url: Optional[str] = None, 
                  api_key: Optional[str] = None,
-                 inference_url: str = "http://localhost:8081"):
+                 inference_url: Optional[str] = None):
         """Initialize screen automation
         
         Args:
@@ -31,6 +31,8 @@ class ScreenAutomation:
             api_key: API key for the agent (default: from KeyManager)
             inference_url: URL of the local inference server
         """
+        agent_url = agent_url or os.environ.get("AURAOS_AGENT_URL", "http://localhost:8765")
+        inference_url = inference_url or os.environ.get("AURAOS_INFERENCE_URL", "http://localhost:8081")
         self.agent_url = agent_url.rstrip('/')
         self.inference_url = inference_url.rstrip('/')
         self.km = KeyManager()
@@ -42,15 +44,15 @@ class ScreenAutomation:
         self._configure_vision()
     
     def _configure_vision(self):
-        """Configure vision model (GPT-4V, Claude-3, or local inference server with llava:13b or Fara-7B)"""
-        # Try OpenAI GPT-4V first
+        """Configure vision model (OpenAI, Anthropic, or local inference server with llava:13b or Fara-7B)"""
+        # Try OpenAI first
         openai_key = self.km.get_key("openai")
         if openai_key:
             self.vision_provider = "openai"
             self.vision_api_key = openai_key
             return
         
-        # Try Anthropic Claude-3
+        # Try Anthropic
         anthropic_key = self.km.get_key("anthropic")
         if anthropic_key:
             self.vision_provider = "anthropic"
@@ -153,7 +155,7 @@ class ScreenAutomation:
         return None
     
     def _analyze_with_openai(self, image_data: str, task: str) -> Optional[Dict]:
-        """Analyze with GPT-4V"""
+        """Analyze with OpenAI"""
         prompt = f"""You are analyzing a desktop screenshot to help automate a task.
 
 Task: {task}
@@ -177,7 +179,7 @@ If the task cannot be completed, respond with:
                     "Content-Type": "application/json"
                 },
                 json={
-                    "model": "gpt-4-vision-preview",
+                    "model": os.environ.get("AURAOS_OPENAI_VISION_MODEL", "gpt-4o-mini"),
                     "messages": [
                         {
                             "role": "user",
@@ -200,8 +202,7 @@ If the task cannot be completed, respond with:
             if response.status_code == 200:
                 result = response.json()
                 content = result["choices"][0]["message"]["content"]
-                # Parse JSON from response
-                return json.loads(content)
+                return self._parse_response_json(content)
             else:
                 print(f"OpenAI API error: {response.status_code}")
                 return None
@@ -210,7 +211,7 @@ If the task cannot be completed, respond with:
             return None
     
     def _analyze_with_anthropic(self, image_data: str, task: str) -> Optional[Dict]:
-        """Analyze with Claude-3"""
+        """Analyze with Anthropic"""
         prompt = f"""You are analyzing a desktop screenshot to help automate a task.
 
 Task: {task}
@@ -227,7 +228,7 @@ Analyze the screenshot and provide the X,Y coordinates to click. Respond ONLY wi
                     "Content-Type": "application/json"
                 },
                 json={
-                    "model": "claude-3-opus-20240229",
+                    "model": os.environ.get("AURAOS_ANTHROPIC_VISION_MODEL", "claude-sonnet-5-6"),
                     "max_tokens": 300,
                     "messages": [
                         {
@@ -251,8 +252,8 @@ Analyze the screenshot and provide the X,Y coordinates to click. Respond ONLY wi
             
             if response.status_code == 200:
                 result = response.json()
-                content = result["content"][0]["text"]
-                return json.loads(content)
+                content = "".join(b.get("text", "") for b in result["content"])
+                return self._parse_response_json(content)
             else:
                 print(f"Anthropic API error: {response.status_code}")
                 return None
@@ -293,23 +294,22 @@ If the task cannot be completed, respond with:
             response = requests.post(
                 f"{self.inference_url}/ask",
                 json={
-                    "prompt": vision_prompt,
-                    "image": image_b64
+                    "query": vision_prompt,
+                    "images": [image_b64]
                 },
                 timeout=180
             )
             
             if response.status_code == 200:
-                result = response.json()
-                
-                # The /ask endpoint returns parsed JSON directly
-                if "action" in result:
+                raw = response.json().get("response", "")
+                result = self._parse_response_json(raw)
+                if result and "action" in result:
                     print(f"🔍 Inference response: action={result.get('action')}, "
                           f"x={result.get('x')}, y={result.get('y')}, "
                           f"confidence={result.get('confidence', 0.0)}")
                     return result
                 else:
-                    print(f"⚠ Unexpected response format: {result}")
+                    print(f"⚠ Unexpected response format: {raw!r}")
                     return None
             else:
                 print(f"❌ Inference server error: {response.status_code}")
@@ -330,7 +330,10 @@ If the task cannot be completed, respond with:
         
         try:
             # Try direct JSON parse first
-            return json.loads(content)
+            parsed = json.loads(content)
+            if isinstance(parsed, list):  # the inference server wraps actions in a list
+                parsed = parsed[0] if parsed else None
+            return parsed if isinstance(parsed, dict) else None
         except json.JSONDecodeError:
             pass
         

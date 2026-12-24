@@ -1,21 +1,22 @@
 {
+    "HOST": "127.0.0.1",
+    "PORT": 5050,
     "GROQ_API_KEY": "your-api-key-here",
-    "OPENAI_API_KEY": "your-openai-api-key-here",
-    "MVP_NOTE": "For the local MVP: install Ollama (./install.sh) and set OLLAMA.enabled to true to run LLMs locally; prefer gemma:2b for low-resource hosts.",
+    "OPENROUTER_API_KEY": "your-api-key-here",
+    "OPENAI_API_KEY": "your-api-key-here",
     "API_TIMEOUT": 60,
-    "MAX_RETRY_ATTEMPTS": 3,
     "OLLAMA": {
-        "enabled": false,
+        "enabled": true,
         "host": "localhost",
         "port": 11434,
         "model": "gemma:2b",
-        "comment": "Set enabled to true after installing Ollama and pulling a model"
+        "comment": "Used whenever Ollama is running and the model is installed"
     },
     "LLM_ROUTING": {
         "prefer_local": true,
         "complexity_threshold": 50,
         "fallback_to_cloud": true,
-        "comment": "prefer_local: Use Ollama first when available. complexity_threshold: 0-100, higher = prefer cloud for complex tasks"
+        "comment": "prefer_local: try Ollama first. complexity_threshold: 0-100, requests scoring at or above it go to the cloud first"
     },
     "VM": {
         "headless": true,
@@ -24,19 +25,6 @@
         "ssh_user": "auraos",
         "ssh_password": "auraos123",
         "comment": "VM settings for QEMU ARM64 virtual machines"
-    },
-    "SECURITY": {
-        "STRICT_MODE": true,
-        "ALLOWED_DOMAINS": [
-            "github.com",
-            "stackoverflow.com",
-            "docs.python.org"
-        ],
-        "RESTRICTED_COMMANDS": [
-            "rm -rf",
-            "sudo",
-            "chmod 777"
-        ]
     },
     "PLUGINS": {
         "shell": {
@@ -58,19 +46,12 @@
         }
     },
     "SELF_IMPROVEMENT": {
-        "auto_install_packages": true,
-        "rollback_enabled": true,
-        "max_errors_before_rollback": 3
+        "auto_install_packages": false,
+        "comment": "true lets the daemon pip-install packages named after missing abilities"
     },
     "OUTPUT_VALIDATION": {
-        "enabled": true,
         "auto_improve": true,
-        "max_improvement_attempts": 3,
-        "improvement_timeout": 30
-    },
-    "MEMORY": {
-        "max_history_items": 100,
-        "similarity_threshold": 0.3
+        "max_improvement_attempts": 2
     },
     "LOGGING": {
         "level": "INFO",
