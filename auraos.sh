@@ -25,21 +25,46 @@ print_header() {
 }
 
 activate_venv() {
-    if [ ! -d "$VENV_DIR" ]; then
-        echo -e "${YELLOW}Creating virtual environment...${NC}"
-        cd "$SCRIPT_DIR/auraos_daemon"
-        python3 -m venv venv
-        source venv/bin/activate
-        pip install -r requirements.txt
+    # The stamp is written last, so an interrupted install is retried
+    if [ ! -f "$VENV_DIR/.auraos-installed" ]; then
+        echo -e "${YELLOW}Setting up Python environment (first run only)...${NC}"
+        python3 -m venv "$VENV_DIR"
+        source "$VENV_DIR/bin/activate"
+        pip install --quiet -r "$SCRIPT_DIR/auraos_daemon/requirements.txt"
+        touch "$VENV_DIR/.auraos-installed"
     else
         source "$VENV_DIR/bin/activate"
     fi
 }
 
+cmd_daemon() {
+    activate_venv
+    cd "$SCRIPT_DIR/auraos_daemon"
+    exec python main.py
+}
+
+cmd_demo() {
+    activate_venv
+    exec python "$SCRIPT_DIR/demo/demo.py" "$@"
+}
+
+cmd_test() {
+    activate_venv
+    cd "$SCRIPT_DIR"
+    exec python -m pytest "$@"
+}
+
 cmd_status() {
     echo -e "${GREEN}Checking system status...${NC}"
     echo ""
+    echo -e "${BLUE}Daemon:${NC}"
+    curl -s -m 3 "http://localhost:${AURAOS_PORT:-5050}/health" || echo "Not running (start it with: $0 daemon)"
+    echo ""
     echo -e "${BLUE}VM Status:${NC}"
+    if ! command -v multipass >/dev/null 2>&1; then
+        echo "Multipass is not installed; the VM desktop is unavailable"
+        return 0
+    fi
     multipass list
     
     # Only check services if VM exists and is running
@@ -79,8 +104,8 @@ cmd_keys() {
         echo -e "${GREEN}Adding API key for $2...${NC}"
         python core/key_manager.py add "$2" "$3"
     elif [ "$1" == "ollama" ]; then
-        MODEL="${2:-fara-7b}"
-        VISION_MODEL="${3:-$MODEL}"
+        MODEL="${2:-gemma:2b}"
+        VISION_MODEL="${3:-llava:13b}"
         echo -e "${GREEN}Setting Ollama: model=$MODEL, vision_model=$VISION_MODEL${NC}"
         python core/key_manager.py enable-ollama "$MODEL" "$VISION_MODEL"
     else
@@ -89,7 +114,7 @@ cmd_keys() {
         echo -e "${YELLOW}  keys add <provider> <key>  - Add API key${NC}"
         echo -e "${YELLOW}  keys onboard               - Interactive API key onboarding (new system)${NC}"
         echo -e "${YELLOW}  keys ollama [model] [vision_model] - Configure Ollama${NC}"
-        echo -e "${YELLOW}Example: $0 keys ollama fara-7b qwen2.5-coder:7b${NC}"
+        echo -e "${YELLOW}Example: $0 keys ollama gemma:2b llava:13b${NC}"
         exit 1
     fi
 }
@@ -924,29 +949,25 @@ cmd_install() {
     done
     echo ""
 
-    echo -e "${BLUE}Step 5/8: Downloading vision model (fara-7b)...${NC}"
-    if ollama list 2>/dev/null | grep -q "fara-7b"; then
-        echo -e "${GREEN}✓ fara-7b model already installed${NC}"
-    else
-        echo "Downloading fara-7b model (this may take several minutes)..."
-        ollama pull fara-7b
-        echo -e "${GREEN}✓ Model downloaded${NC}"
-    fi
+    # Keep these defaults in step with auraos_daemon/inference_server.py
+    TEXT_MODEL="${AURAOS_TEXT_MODEL:-gemma:2b}"
+    VISION_MODEL="${AURAOS_VISION_MODEL:-llava:13b}"
+    echo -e "${BLUE}Step 5/8: Downloading models ($TEXT_MODEL, $VISION_MODEL)...${NC}"
+    for model in "$TEXT_MODEL" "$VISION_MODEL"; do
+        if ollama list 2>/dev/null | grep -qF "$model"; then
+            echo -e "${GREEN}✓ $model already installed${NC}"
+        else
+            echo "Downloading $model (this may take several minutes)..."
+            ollama pull "$model"
+            echo -e "${GREEN}✓ $model downloaded${NC}"
+        fi
+    done
     echo ""
 
     echo -e "${BLUE}Step 6/8: Setting up Python virtual environment...${NC}"
+    activate_venv
     cd "$SCRIPT_DIR/auraos_daemon"
-    if [ ! -d "venv" ]; then
-        echo "Creating virtual environment..."
-        python3 -m venv venv
-        source venv/bin/activate
-        echo "Installing Python packages..."
-        pip install --upgrade pip setuptools wheel --quiet
-        pip install -r requirements.txt --quiet
-        echo -e "${GREEN}✓ Python environment created${NC}"
-    else
-        echo -e "${GREEN}✓ Virtual environment already exists${NC}"
-    fi
+    echo -e "${GREEN}✓ Python environment ready${NC}"
     echo ""
 
     echo -e "${BLUE}Step 7/8: Setting up configuration...${NC}"
@@ -963,10 +984,8 @@ cmd_install() {
     fi
     echo ""
 
-    echo -e "${BLUE}Step 8/8: Configuring Ollama for vision tasks...${NC}"
-    source venv/bin/activate
-    python core/key_manager.py enable-ollama fara-7b fara-7b 2>/dev/null || echo "Configured Ollama"
-    echo -e "${GREEN}✓ Ollama configured with fara-7b for vision${NC}"
+    echo -e "${BLUE}Step 8/8: Configuring Ollama...${NC}"
+    python core/key_manager.py enable-ollama "$TEXT_MODEL" "$VISION_MODEL"
     echo ""
 
     echo -e "${BLUE}╔════════════════════════════════════════╗${NC}"
@@ -1201,6 +1220,7 @@ VNC_START
     # Copy new dual-mode terminal and browser from local workspace
     echo "Copying AuraOS Terminal (dual-mode) and Browser to VM..."
     multipass transfer auraos_terminal.py "$VM_NAME:/tmp/auraos_terminal.py" 2>/dev/null || true
+    multipass transfer auraos_daemon/core/security.py "$VM_NAME:/tmp/auraos_security.py" 2>/dev/null || true
     multipass transfer auraos_browser.py "$VM_NAME:/tmp/auraos_browser.py" 2>/dev/null || true
     multipass transfer auraos_vision.py "$VM_NAME:/tmp/auraos_vision.py" 2>/dev/null || true
     multipass transfer auraos_launcher.py "$VM_NAME:/tmp/auraos_launcher.py" 2>/dev/null || true
@@ -1271,6 +1291,11 @@ LOG_INIT
 if [ -f /tmp/auraos_terminal.py ]; then
     cp /tmp/auraos_terminal.py /opt/auraos/bin/auraos_terminal.py
     chmod +x /opt/auraos/bin/auraos_terminal.py
+fi
+
+# Safety policy used by the terminal
+if [ -f /tmp/auraos_security.py ]; then
+    cp /tmp/auraos_security.py /opt/auraos/bin/auraos_security.py
 fi
 
 if [ -f /tmp/auraos_browser.py ]; then
@@ -2593,6 +2618,8 @@ cmd_dev() {
         fi
     done
     
+    multipass transfer "$SCRIPT_DIR/auraos_daemon/core/security.py" "$VM_NAME:/tmp/auraos_security.py"
+
     echo ""
     echo -e "${YELLOW}[2/3]${NC} Installing files in VM..."
     
@@ -2604,7 +2631,7 @@ mkdir -p /opt/auraos/bin
 chown -R ${AURAOS_USER}:${AURAOS_USER} /opt/auraos/bin || true
 
 # Install transferred Python files
-for pyfile in auraos_terminal.py auraos_browser.py auraos_vision.py auraos_launcher.py auraos_onboarding.py; do
+for pyfile in auraos_terminal.py auraos_security.py auraos_browser.py auraos_vision.py auraos_launcher.py auraos_onboarding.py; do
     if [ -f "/tmp/$pyfile" ]; then
         cp "/tmp/$pyfile" "/opt/auraos/bin/$pyfile"
         chmod +x "/opt/auraos/bin/$pyfile"
@@ -2649,6 +2676,10 @@ cmd_help() {
     echo "Usage: $0 <command> [options]"
     echo ""
     echo "Commands:"
+    echo "  daemon             - Run the AuraOS daemon in the foreground (localhost:5050)"
+    echo "  ai [request]       - Ask AuraOS to do something; no request opens a shell"
+    echo "  demo               - Self-contained demo, needs no model or VM (--real uses yours)"
+    echo "  test               - Run the test suite"
     echo "  install            - Install all dependencies (Homebrew, Multipass, Ollama, Python)"
     echo "  vm-setup           - Create Ubuntu VM with AI terminal, desktop, and full stack"
     echo "  dev                - Quick sync: transfer Python files to VM without reinstall"
@@ -2688,6 +2719,21 @@ cmd_help() {
 
 # Main command dispatcher
 case "$1" in
+    daemon)
+        cmd_daemon
+        ;;
+    ai)
+        shift
+        exec python3 "$SCRIPT_DIR/auraos_daemon/ai" "$@"
+        ;;
+    demo)
+        shift
+        cmd_demo "$@"
+        ;;
+    test)
+        shift
+        cmd_test "$@"
+        ;;
     install)
         cmd_install
         ;;

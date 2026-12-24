@@ -5,10 +5,9 @@ Handles safe self-modification, validation, and rollback.
 import logging
 from flask import jsonify
 from core.ability_tree import AbilityTree
+import re
 import subprocess
 import sys
-import os
-import importlib
 
 class SelfImprovement:
     def __init__(self, daemon):
@@ -35,6 +34,16 @@ class SelfImprovement:
         return jsonify({"status": "Self-improvement attempted.", "missing": self.ability_tree.get_missing()}), 200
 
     def _try_install_package(self, package_name):
+        """pip-install a package named after a missing ability.
+
+        Off by default: ability names can come from any API caller or from
+        error text, and installing a package runs its code.
+        """
+        settings = self.daemon.config.get("SELF_IMPROVEMENT", {})
+        if not settings.get("auto_install_packages", False):
+            return {"success": False, "error": "auto_install_packages is disabled"}
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", package_name):
+            return {"success": False, "error": f"not a package name: {package_name!r}"}
         try:
             logging.info(f"[Self-Improve] Installing package: {package_name}")
             result = subprocess.run([sys.executable, "-m", "pip", "install", package_name], capture_output=True, text=True)
@@ -51,7 +60,7 @@ class SelfImprovement:
     def _reload_plugins(self):
         # Reload plugins after installing new packages
         try:
-            importlib.reload(self.daemon.plugin_manager)
+            self.daemon.plugin_manager._discover_plugins()
             logging.info("[Self-Improve] Plugins reloaded.")
         except Exception as e:
             logging.error(f"[Self-Improve] Failed to reload plugins: {e}")

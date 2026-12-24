@@ -1,63 +1,47 @@
 """
-Decision engine for AuraOS Autonomous AI Daemon v8
-Selects the best plugin/tool for a given task.
+Decision engine for the AuraOS daemon: picks the plugin that handles an intent.
 """
 import logging
-from flask import request, jsonify
+import re
+
+from flask import jsonify
+
+# Checked in order; the first loaded plugin with a matching phrase wins.
+# Phrases match on word boundaries, so "app" does not fire on "append".
+# Keep them specific: anything unmatched goes to the shell plugin.
+ROUTES = [
+    ("vm_manager", ["vm", "vms", "virtual machine", "qemu"]),
+    ("selenium_automation", [
+        "browser", "selenium", "navigate to", "open website", "click on",
+        "take a screenshot of", "search google", "fill form", "fill in the form", "scrape",
+    ]),
+    ("window_manager", [
+        "window", "windows", "open app", "close app", "launch", "list apps",
+        "focus", "click at", "type into",
+    ]),
+]
+
 
 class DecisionEngine:
     def __init__(self, plugin_manager):
         self.plugin_manager = plugin_manager
 
-    def handle_generate_script(self):
-        data = request.get_json(force=True)
-        intent = data.get("intent", "")
-        context = data.get("context", {})
-        
-        # Log the intent
-        logging.info(f"Processing intent: {intent[:100]}{'...' if len(intent) > 100 else ''}")
-        
-        # Enhanced plugin routing with priority order
-        intent_lower = intent.lower()
-        
-        # VM-related intents (highest priority for isolation)
-        if any(k in intent_lower for k in [
-            "vm", "virtual machine", "create vm", "start vm", "stop vm",
-            "execute in vm", "run in vm", "qemu"
-        ]):
-            plugin = self.plugin_manager.get_plugin('vm_manager')
-            if plugin:
-                logging.info("Routing to vm_manager plugin")
-                return plugin.generate_script(intent, context)
-        
-        # Browser automation intents
-        if any(k in intent_lower for k in [
-            "browser", "selenium", "web", "navigate", "open website",
-            "click on", "screenshot", "download from", "search google",
-            "fill form", "submit", "scrape"
-        ]):
-            plugin = self.plugin_manager.get_plugin('selenium_automation')
-            if plugin:
-                logging.info("Routing to selenium_automation plugin")
-                return plugin.generate_script(intent, context)
-        
-        # Window/app management intents
-        if any(k in intent_lower for k in [
-            "window", "app", "application", "gui", "launch", "open app",
-            "close app", "activate", "focus", "move window", "resize window",
-            "click at", "type into", "list apps"
-        ]):
-            plugin = self.plugin_manager.get_plugin('window_manager')
-            if plugin:
-                logging.info("Routing to window_manager plugin")
-                return plugin.generate_script(intent, context)
-        
-        # Default to shell plugin for everything else
-        plugin = self.plugin_manager.get_plugin('shell')
-        if not plugin:
-            logging.error("Shell plugin not found")
-            return jsonify({"error": "No suitable plugin found."}), 500
-        
-        logging.info("Routing to shell plugin (default)")
-        return plugin.generate_script(intent, context)
+    def choose_plugin(self, intent):
+        """Return the name of the plugin that should handle an intent."""
+        text = intent.lower()
+        for name, phrases in ROUTES:
+            if self.plugin_manager.get_plugin(name) and any(
+                re.search(rf"\b{re.escape(p)}\b", text) for p in phrases
+            ):
+                return name
+        return "shell"
 
+    def generate(self, intent, context=None):
+        if not isinstance(intent, str) or not intent.strip():
+            return jsonify({"error": "No intent specified."}), 400
+        name = self.choose_plugin(intent)
+        plugin = self.plugin_manager.get_plugin(name)
+        if not plugin:
+            return jsonify({"error": "No suitable plugin found."}), 500
+        logging.info(f"Routing intent to {name}: {intent[:100]}")
+        return plugin.generate_script(intent, context or {})

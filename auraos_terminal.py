@@ -19,17 +19,40 @@ import select
 import time
 import signal
 import fcntl
-import random
+import importlib.util
 import struct
+import tempfile
+import uuid
 
 # Smart URL detection: use host gateway IP when running inside VM
 def get_inference_url():
     """Get the correct inference server URL based on environment."""
+    if os.environ.get("AURAOS_INFERENCE_URL"):
+        return os.environ["AURAOS_INFERENCE_URL"].rstrip("/")
     if os.path.exists("/opt/auraos"):
         return "http://192.168.2.1:8081"
     return "http://localhost:8081"
 
 INFERENCE_URL = get_inference_url()
+
+def load_safety_check():
+    """Load check_script from the shared safety policy.
+
+    It is auraos_daemon/core/security.py in a checkout and is installed next to
+    this file as auraos_security.py in the VM.
+    """
+    here = os.path.dirname(os.path.abspath(__file__))
+    for path in (os.path.join(here, "auraos_security.py"),
+                 os.path.join(here, "auraos_daemon", "core", "security.py")):
+        if os.path.exists(path):
+            spec = importlib.util.spec_from_file_location("auraos_security", path)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            return module.check_script
+    print("[WARN] Safety policy not found: every command will need confirmation", file=sys.stderr)
+    return None
+
+check_script = load_safety_check()
 
 # Configuration
 AUTO_RETRY_ERRORS = True
@@ -171,11 +194,9 @@ class AuraOSTerminal:
                     # Get and configure terminal attributes - DISABLE ECHO to hide shell noise
                     try:
                         attrs = termios.tcgetattr(0)
-                        # attrs[3] is c_lflag (local flags)
-                        # DISABLE ECHO - we don't want to see commands echoed back
-                        # Keep ICANON for line-buffered input
-                        # Keep ECHO enabled so interactive prompts behave normally
-                        attrs[3] |= termios.ECHO  # Ensure echo ON
+                        # attrs[3] is c_lflag (local flags). Echo off: otherwise every
+                        # command we send comes back mixed into its output.
+                        attrs[3] &= ~termios.ECHO
                         attrs[3] |= termios.ICANON  # Keep line buffering (canonical mode)
                         # attrs[6] is cc (control characters). Use blocking reads per-line.
                         attrs[6][termios.VMIN] = 1    # Wait for at least 1 byte (canonical)
@@ -187,10 +208,11 @@ class AuraOSTerminal:
                     # Set environment variables
                     os.environ['LINES'] = str(rows)
                     os.environ['COLUMNS'] = str(cols)
+                    os.environ['PS1'] = os.environ['PS2'] = ''  # no prompts in the output
                     
                     # Execute bash interactively
                     # +H disables history expansion for more reliable output parsing
-                    os.execvp("bash", ["bash", "--noprofile", "--norc", "-i", "+H"])
+                    os.execvp("bash", ["bash", "--noprofile", "--norc", "--noediting", "-i", "+H"])
                     # If execvp succeeds, this line is never reached
                     # If execvp fails, the exception is caught below
                     
@@ -291,11 +313,23 @@ class AuraOSTerminal:
         except queue.Empty:
             return None
 
+    def _confirm(self, question):
+        """Ask a yes/no question from the worker thread. No answer means no."""
+        from tkinter import messagebox
+        q = queue.Queue()
+        self.root.after(0, lambda: q.put(messagebox.askyesno("Confirm command", question, parent=self.root)))
+        try:
+            return bool(q.get(timeout=300))
+        except queue.Empty:
+            return False
+
     def _run_subprocess_fallback(self, command, timeout=60):
         """Fallback execution path when PTY shell is unavailable: use subprocess.run."""
         try:
-            proc = subprocess.run(command, shell=True, capture_output=True, text=True, timeout=timeout)
+            proc = subprocess.run(["bash", "-c", command], capture_output=True, text=True, timeout=timeout)
             return proc.returncode, proc.stdout or "", proc.stderr or "", os.getcwd()
+        except subprocess.TimeoutExpired:
+            return 124, "", f"Timed out after {timeout} seconds", os.getcwd()
         except Exception as e:
             return 1, "", str(e), os.getcwd()
 
@@ -310,30 +344,28 @@ class AuraOSTerminal:
         return False
 
     def _attempt_with_sudo(self, command, timeout=60):
-        """Try to run given command with sudo. First try non-interactive sudo, then prompt for password if needed."""
+        """Run a command with sudo: without a password if allowed, else ask for one."""
+        command = re.sub(r"^sudo\s+", "", command.strip())
+        # sudo applies to one command only, so compound commands need a shell.
+        if re.search(r"[;&|<>\n$()]", command):
+            sudo_args = f"bash -c {shlex.quote(command)}"
+        else:
+            sudo_args = command
+        code, out, err, cwd = self._run_in_shell(f"sudo -n {sudo_args}", timeout=timeout)
+        if code == 0 or "password" not in (out + err).lower():
+            return code, out, err, cwd
+
+        password = self._request_password()
+        if not password:
+            return 1, "", "sudo password required but not provided", cwd
+        # Pass the password on stdin so it never appears in a command line or file.
         try:
-            # If command already contains sudo, just run it
-            if command.strip().startswith('sudo'):
-                return self._run_in_shell(command, timeout=timeout)
-
-            # Try non-interactive sudo first
-            sudo_try = f"sudo -n {command}"
-            code, out, err, cwd = self._run_in_shell(sudo_try, timeout=10)
-            if code == 0:
-                return code, out, err, cwd
-
-            # If non-interactive sudo failed due to password, prompt
-            password = self._request_password()
-            if not password:
-                return 1, "", "sudo password required but not provided", os.getcwd()
-
-            # Safely quote password and command
-            safe_pw = shlex.quote(password)
-            # Use -S to read password from stdin, -p '' to suppress prompt
-            full_cmd = f"echo {safe_pw} | sudo -S -p '' {command}"
-            return self._run_in_shell(full_cmd, timeout=timeout)
-        except Exception as e:
-            return 1, "", str(e), os.getcwd()
+            proc = subprocess.run(
+                ["sudo", "-S", "-p", "", "bash", "-c", command], input=password + "\n",
+                capture_output=True, text=True, timeout=timeout, cwd=cwd or None)
+            return proc.returncode, proc.stdout, proc.stderr, cwd
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return 1, "", str(e), cwd
         
     def setup_ui(self):
         # Title Bar
@@ -501,6 +533,11 @@ REMEMBER: Output ONLY the command(s). Nothing else."""
         """Extract command from AI response. Aggressively defensive against markup and injection."""
         original_text = response_text
         
+        # A fenced block is exactly the command: keep it as written
+        fenced = re.search(r"```[a-zA-Z0-9_+-]*[ \t]*\n(.*?)```", response_text, re.DOTALL)
+        if fenced and fenced.group(1).strip():
+            return fenced.group(1).strip()
+        
         # Strip code fences with optional language markers: ```bash, ``` bash, ``` etc.
         response_text = re.sub(r"```\s*(?:[a-zA-Z0-9_+-]*)", "", response_text)  # Remove stray code fences
         
@@ -521,8 +558,8 @@ REMEMBER: Output ONLY the command(s). Nothing else."""
             'the command', 'you can', 'alternatively', 'use:', 'try:',
             'run:', 'execute:', 'the bash', 'a command', 'to check',
             'result:', 'note that', 'if you', 'you need to', 'make sure',
-            'first run', 'then', 'after that', 'next', 'to do this',
-            'option:', 'you should', 'remember to', 'important:', 'step'
+            'first run', 'after that', 'to do this',
+            'option:', 'you should', 'remember to', 'important:'
         ]
         
         for line in lines:
@@ -539,7 +576,7 @@ REMEMBER: Output ONLY the command(s). Nothing else."""
                 continue
             
             # Skip obvious preamble patterns
-            if any(line_lower.startswith(p) or line_lower.endswith(p) for p in desc_patterns):
+            if any(line_lower.startswith(p) for p in desc_patterns):
                 continue
             
             # Skip lines that end with colon and don't contain command-like chars
@@ -593,91 +630,47 @@ REMEMBER: Output ONLY the command(s). Nothing else."""
             if re.search(pattern, command):
                 return False, f"Injection pattern: {pattern}", ""
         
-        lines = command.strip().split('\n')
-        corrected_lines = []
-
-        for line in lines:
-            line = line.strip()
-            if not line:
-                continue
-
-            # Use shlex.split for robust tokenization (handles quotes)
-            try:
-                parts = shlex.split(line)
-            except Exception:
-                parts = line.split()
-
-            if not parts:
-                continue
-
-            binary = parts[0]
-            args_parts = parts[1:]
-
-            # If the first token looks like flags (e.g. '-sL'), try to infer the intended binary.
-            if binary.startswith('-'):
-                inferred = None
-
-                # 1) If any token looks like a URL, prefer curl/wget
-                for t in parts:
-                    if isinstance(t, str) and (t.startswith('http://') or t.startswith('https://')):
-                        for cand in ('curl', 'wget'):
-                            if self._resolve_binary(cand):
-                                inferred = cand
-                                break
-                        if inferred:
-                            break
-
-                # 2) Otherwise, search later tokens for an executable name
-                if not inferred:
-                    for idx, t in enumerate(parts[1:], start=1):
-                        if not t.startswith('-'):
-                            if self._resolve_binary(t):
-                                inferred = t
-                                # Remove the found binary from its later position so we don't duplicate it
-                                args_parts = [p for i, p in enumerate(parts[1:], start=1) if i != idx]
-                                break
-
-                # 3) Fallback heuristic: if a path-like token is present, assume 'ls' (if available)
-                if not inferred:
-                    if any('/' in t or t.startswith('.') or t.startswith('~') for t in parts[1:]):
-                        if self._resolve_binary('ls'):
-                            inferred = 'ls'
-
-                # 4) As a last resort, if flags contain typical curl flags, assume curl
-                if not inferred:
-                    flagstr = ''.join(parts[0].lstrip('-'))
-                    if any(ch in flagstr for ch in ('s', 'L', 'S')):
-                        if self._resolve_binary('curl'):
-                            inferred = 'curl'
-
-                # If we inferred a binary, insert it at the front and rebuild parts
-                if inferred:
-                    # Avoid duplicating the inferred token if it already appears later
-                    new_parts = [inferred] + [p for p in parts if p != inferred]
-                    parts = new_parts
-                    binary = parts[0]
-                    args_parts = parts[1:]
-
-            # Strip any remaining backticks from binary name
-            binary = binary.strip('`')
-
-            # Resolve binary with fallbacks (python->python3, pip->pip3, etc)
-            resolved = self._resolve_binary(binary)
-            if not resolved:
-                hint = self._suggest_fallback(binary)
-                # If binary looks like flags, provide a clearer hint
-                if binary.startswith('-'):
-                    return False, f"Command appears to start with flags: {binary}. Did you mean e.g. 'curl {binary} <url>' or include the binary name? (try: {hint})", ""
-                return False, f"Command not found: {binary} (try: {hint})", ""
-
-            # Reconstruct corrected line using resolved binary path and remaining args
-            corrected = ' '.join([resolved] + args_parts).strip()
-            corrected_lines.append(corrected)
+        command = command.strip()
+        try:
+            syntax = subprocess.run(["bash", "-n", "-c", command], capture_output=True, text=True, timeout=5)
+            if syntax.returncode != 0:
+                return False, f"Shell syntax error: {syntax.stderr.strip()[:200]}", ""
+        except (OSError, subprocess.TimeoutExpired):
+            pass
         
-        if not corrected_lines:
+        # Multi-line scripts may hold loops or here-documents, where a line does
+        # not have to start with a command. bash reports missing commands itself.
+        if '\n' in command:
+            return True, "", command
+        
+        try:
+            parts = shlex.split(command)
+        except ValueError:
+            parts = command.split()
+        if not parts:
             return False, "No valid commands", ""
+        binary = parts[0]
         
-        return True, "", '\n'.join(corrected_lines)
+        # The model sometimes drops the program name and starts with its flags.
+        if binary.startswith('-'):
+            if any(t.startswith(('http://', 'https://')) for t in parts):
+                inferred = next((c for c in ('curl', 'wget') if self._resolve_binary(c)), None)
+                if inferred:
+                    return True, "", f"{inferred} {command}"
+            return False, f"Command appears to start with flags: {binary}", ""
+        
+        # Shell syntax such as VAR=x, (subshell), $cmd or >file is not a program name.
+        if not re.fullmatch(r"[A-Za-z0-9_./~+-]+", binary):
+            return True, "", command
+        
+        resolved = self._resolve_binary(os.path.expanduser(binary))
+        if not resolved:
+            hint = self._suggest_fallback(binary)
+            return False, f"Command not found: {binary} (try: {hint})", ""
+        # Swap in a fallback (python -> python3) and leave the rest untouched.
+        if os.path.basename(resolved) != os.path.basename(binary) and command.startswith(binary):
+            command = resolved + command[len(binary):]
+        return True, "", command
     
     def _resolve_binary(self, binary):
         """Resolve binary path; try common fallbacks including platform-specific (python->python3, ip->ifconfig on macOS, etc)."""
@@ -697,7 +690,7 @@ REMEMBER: Output ONLY the command(s). Nothing else."""
         for candidate in candidates:
             try:
                 result = subprocess.run(
-                    f"command -v {candidate}",
+                    f"command -v {shlex.quote(candidate)}",
                     shell=True,
                     capture_output=True,
                     timeout=2,
@@ -712,37 +705,30 @@ REMEMBER: Output ONLY the command(s). Nothing else."""
         return None
 
     def _validate_command(self, command):
-        """Validate command for dangerous patterns"""
-        dangerous_patterns = [
-            'rm -rf /',  # Recursive delete root
-            ':(){:|:&};:',  # Bash fork bomb
-            'mkfs',  # Format filesystem
-            'dd if=/dev/zero',  # Destructive writes
-        ]
-        
-        cmd_lower = command.lower()
-        for pattern in dangerous_patterns:
-            if pattern.lower() in cmd_lower:
-                return False, f"Potentially dangerous pattern detected: {pattern}"
-        
-        return True, ""
+        """Apply the safety policy. Returns (allowed, reason); may ask the user."""
+        verdict = check_script(command) if check_script else None
+        if verdict and verdict.level == "block":
+            return False, f"Blocked: {verdict.reason}"
+        if verdict and verdict.level == "allow":
+            return True, ""
+        reason = verdict.reason if verdict else "the safety policy is not installed"
+        if self._confirm(f"This command needs your approval ({reason}):\n\n{command}\n\nRun it?"):
+            return True, ""
+        return False, "Not approved"
 
     def _analyze_command_result(self, command, stdout, stderr, exit_code, cwd=""):
         """Analyze if a command succeeded or failed, provide recovery hints for common errors."""
-        # Check for sudo password prompt in output
-        combined_output = stdout + stderr
-        if "[sudo]" in combined_output or "password" in combined_output.lower() or "Password:" in combined_output:
+        if exit_code == 0:
+            return {"success": True, "reason": "exit code 0", "issue": "", "hint": ""}
+        
+        combined_output = (stdout + stderr).lower()
+        if "[sudo]" in combined_output or "sudo: a password is required" in combined_output:
             return {
                 "success": False,
                 "reason": "password_required",
                 "issue": "Command requires password input",
                 "hint": "User needs to enter password"
             }
-        
-        if exit_code == 0:
-            return {"success": True, "reason": "exit code 0", "issue": "", "hint": ""}
-        # Do not treat non-zero exit codes as success even if stdout contains text.
-        # Rely on explicit exit_code == 0 for success to avoid false positives.
         
         # Check for common permission denied patterns
         if "permission denied" in stderr.lower() or "permission denied" in stdout.lower():
@@ -767,7 +753,7 @@ REMEMBER: Output ONLY the command(s). Nothing else."""
         return {
             "success": False,
             "reason": f"exit code {exit_code}",
-            "issue": stderr[:200] if stderr else "No error output",
+            "issue": (stderr or stdout)[-200:] or "No error output",
             "hint": hint
         }
 
@@ -792,7 +778,7 @@ Output ONLY a new bash command to fix this. NOTHING ELSE."""
             response = requests.post(
                 f"{INFERENCE_URL}/generate",
                 json={"prompt": self._build_system_prompt() + f"\n\n{prompt}"},
-                timeout=15
+                timeout=120  # a local model may have to load first
             )
             
             if response.status_code == 200:
@@ -848,109 +834,70 @@ Output ONLY a new bash command to fix this. NOTHING ELSE."""
             print(f"[WARN] PTY shell unavailable, falling back to subprocess for: {command[:80]}", file=sys.stderr)
             return self._run_subprocess_fallback(command, timeout=max(30, timeout))
         
+        is_valid, err, corrected = self._validate_command_safe(command)
+        if not is_valid:
+            return 1, "", err, ""
+        
+        # Source the command from a file so that quoting and multi-line scripts
+        # survive, while cd and variables still persist in the shell. The status
+        # line only matches once printf has filled in the exit code.
+        token = uuid.uuid4().hex
+        done = re.compile(rf"__DONE_{token}_(\d+)__([^\r\n]*)")
+        script_fd, script_path = tempfile.mkstemp(prefix="auraos_cmd_", suffix=".sh")
         try:
-            # Pre-exec validation: detect injections and resolve binaries
-            is_valid, err, corrected = self._validate_command_safe(command)
-            if not is_valid:
-                return 1, "", err, ""
+            with os.fdopen(script_fd, "w") as f:
+                f.write(corrected + "\n")
+            self._read_shell_output(timeout=0.1)  # drop output left over from earlier commands
+            os.write(self.shell_fd, (
+                f". {shlex.quote(script_path)}; "
+                f"printf '\\n__DONE_{token}_%s__%s\\n' \"$?\" \"$PWD\"\n").encode())
+            output = self._read_shell_output(timeout=timeout, until=done)
+            match = done.search(output)
+            if match:
+                text = self._clean_shell_output(output[:match.start()].replace("\r\n", "\n"))
+                return int(match.group(1)), text, "", match.group(2)
             
-            if corrected:
-                command = corrected
-            
-            # Get current working directory before executing
-            pwd_cmd = "pwd\n"
-            os.write(self.shell_fd, pwd_cmd.encode())
-            time.sleep(0.1)
-            cwd = self._read_shell_output(timeout=1).strip().split('\n')[-1]
-            
-            # Use unique markers to avoid collision (PID + random UUID)
-            marker_uuid = f"{os.getpid()}_{random.randint(100000, 999999)}"
-            marker_start = f"__CMD_START_{marker_uuid}__"
-            marker_end = f"__CMD_END_{marker_uuid}__"
-            
-            # Build safe command using printf (avoids echo interpretation)
-            # Capture exit code safely in a variable
-            full_command = (
-                f"printf '%s\\n' '{marker_start}'\n"
-                f"{command}\n"
-                f"__e__=$?\n"
-                f"printf '__STATUS__%s__/STATUS__\\n' \"$__e__\"\n"
-                f"printf '%s\\n' '{marker_end}'\n"
-            )
-            
-            # Debug logging
-            import sys
-            print(f"[DEBUG] Executing: {repr(command[:80])}", file=sys.stderr)
-            
-            os.write(self.shell_fd, full_command.encode())
-            
-            # Capture output with timeout, exit early when end marker is found
-            output = self._read_shell_output(timeout=min(timeout, 10), end_marker=marker_end)
-            print(f"[DEBUG] Output length: {len(output)}, looking for markers", file=sys.stderr)
-            
-            # Parse output between markers
-            if marker_start in output and marker_end in output:
-                start_idx = output.find(marker_start) + len(marker_start)
-                end_idx = output.find(marker_end)
-                captured = output[start_idx:end_idx].strip()
-                
-                # Extract exit status
-                status_match = re.search(r"__STATUS__(\d+)__/STATUS__", captured)
-                exit_code = int(status_match.group(1)) if status_match else 0
-                
-                # Remove status line and clean up any shell noise from output
-                result_output = re.sub(r"__STATUS__\d+__/STATUS__\n?", "", captured)
-                
-                # Remove bash prompts, command echoes, and other shell noise
-                result_output = self._clean_shell_noise(result_output, command)
-                
-                return exit_code, result_output, "", cwd
-            else:
-                print(f"[DEBUG] Markers not found in output", file=sys.stderr)
-                return 0, output, "", cwd
-                
-        except Exception as e:
-            import traceback
-            print(f"[DEBUG] Exception: {e}\n{traceback.format_exc()}", file=sys.stderr)
+            # Still running: interrupt it so the shell is usable for the next command
+            os.write(self.shell_fd, b"\x03")
+            self._read_shell_output(timeout=2, until=done)
+            text = self._clean_shell_output(output.replace("\r\n", "\n"))
+            return 124, text, f"Timed out after {timeout} seconds", ""
+        except OSError as e:
             return 1, "", str(e), ""
+        finally:
+            os.unlink(script_path)
+            self._restart_shell_if_dead()
     
-    def _read_shell_output(self, timeout=5, end_marker=None):
-        """Read available output from shell with timeout and optional end marker detection"""
-        if not self.shell_fd:
-            return ""
+    def _restart_shell_if_dead(self):
+        """Start a new shell if the command ended the old one (for example 'exit')"""
+        try:
+            if os.waitpid(self.shell_pid, os.WNOHANG)[0] == 0:
+                return
+        except ChildProcessError:
+            pass
+        os.close(self.shell_fd)
+        self._init_shell()
+    
+    def _read_shell_output(self, timeout=5, until=None):
+        """Read shell output until a regex matches or the timeout expires.
         
-        output = ""
-        start_time = time.time()
-        no_data_count = 0
-        
-        while time.time() - start_time < timeout:
+        Silence does not end the read: a quiet command is still running."""
+        output = b""
+        deadline = time.monotonic() + timeout
+        while self.shell_fd and time.monotonic() < deadline:
             try:
                 ready, _, _ = select.select([self.shell_fd], [], [], 0.05)
-                if ready:
-                    chunk = os.read(self.shell_fd, 4096)
-                    if chunk:
-                        output += chunk.decode('utf-8', errors='ignore')
-                        no_data_count = 0  # Reset counter when we get data
-                        
-                        # If end marker is specified and found, stop early
-                        if end_marker and end_marker in output:
-                            break
-                    else:
-                        break
-                else:
-                    # No data available right now
-                    no_data_count += 1
-                    
-                    # If we have data and haven't received anything in 3 iterations,
-                    # assume command is done
-                    if output and no_data_count >= 3:
-                        break
-                    
-                    time.sleep(0.01)
-            except (OSError, IOError):
+                if not ready:
+                    continue
+                chunk = os.read(self.shell_fd, 4096)
+            except OSError:
                 break
-        
-        return output
+            if not chunk:
+                break  # the shell exited
+            output += chunk
+            if until and until.search(output.decode("utf-8", errors="ignore")):
+                break
+        return output.decode("utf-8", errors="ignore")
 
     def _convert_and_execute(self, user_request):
         """Convert English to bash and execute with AI-driven error recovery"""
@@ -968,23 +915,11 @@ Output ONLY a new bash command to fix this. NOTHING ELSE."""
                 # Execute
                 self.append_text("⚡ Executing...\n", "info")
 
-                # If this command looks like it requires privileges, attempt sudo first
-                exit_code = None
-                stdout = stderr = cwd = ""
-                if self._should_try_sudo(command):
-                    self.append_text("[i] Command appears privileged — attempting with sudo first...\n", "info")
-                    try:
-                        exit_code, stdout, stderr, cwd = self._attempt_with_sudo(command, timeout=30)
-                    except Exception as e:
-                        self.append_text(f"❌ Sudo attempt error: {e}\n", "error")
-
-                # If sudo attempt was not done or failed, run the original command normally
-                if exit_code is None or exit_code != 0:
-                    try:
-                        exit_code, stdout, stderr, cwd = self._run_in_shell(command, timeout=30)
-                    except Exception as e:
-                        self.append_text(f"❌ Execution error: {str(e)}\n", "error")
-                        break
+                try:
+                    exit_code, stdout, stderr, cwd = self._run_in_shell(command, timeout=30)
+                except Exception as e:
+                    self.append_text(f"❌ Execution error: {str(e)}\n", "error")
+                    break
                 
                 # Display output (cleaned for readability)
                 if stdout:
@@ -1014,67 +949,22 @@ Output ONLY a new bash command to fix this. NOTHING ELSE."""
                     failure_issue = analysis.get("issue", stderr or "No error details")
                     failure_hint = analysis.get("hint", "")
                     
-                    # Special handling for password prompts and permission issues
-                    if failure_reason == "password_required":
-                        self.append_text(f"\n🔐 Password required:\n", "info")
-                        self.append_text(f"Command: {command}\n\n", "command")
-
-                        # Show password input field
-                        password = self._request_password()
-                        if password:
-                            # Re-run with password via sudo -S (read from stdin)
-                            self.append_text(f"[*] Retrying with password...\n", "info")
-                            try:
-                                safe_pw = shlex.quote(password)
-                                full_cmd = f"echo {safe_pw} | sudo -S -p '' {command.replace('sudo ', '')}"
-                                exit_code, stdout, stderr, cwd = self._run_in_shell(full_cmd, timeout=30)
-
-                                if stdout:
-                                    clean = self._clean_shell_output(stdout)
-                                    if clean:
-                                        self.append_text(f"{clean}\n", "info")
-
-                                if exit_code == 0:
-                                    self.append_text(f"[OK] Command succeeded\n", "success")
-                                    self.status_label.config(text="Ready", fg='#6db783')
-                                    self.is_processing = False
-                                    self.retry_count = 0
-                                    return
-                            except Exception as e:
-                                self.append_text(f"[!] Password execution failed: {e}\n", "error")
-                        else:
-                            self.append_text(f"[!] Password entry cancelled\n", "error")
-
-                        # Fall through to retry logic
-
-                    # If permission denied or heuristics say this likely needs sudo, try automatically
-                    if failure_reason == 'permission_denied' or self._should_try_sudo(command):
-                        self.append_text(f"[!] Detected permission issue or privileged action. Trying with sudo...\n", "info")
-                        try:
-                            code, out, err, cwd = self._attempt_with_sudo(command, timeout=30)
-                            if out:
-                                clean = self._clean_shell_output(out)
-                                if clean:
-                                    self.append_text(f"{clean}\n", "info")
-                            if code == 0:
-                                self.append_text(f"[OK] Command succeeded with sudo\n", "success")
-                                self.status_label.config(text="Ready", fg='#6db783')
-                                self.is_processing = False
-                                self.retry_count = 0
-                                return
-                            else:
-                                self.append_text(f"[!] Sudo attempt failed: {err}\n", "error")
-                                # feed this into error_analysis for AI retry
-                                error_analysis = {
-                                    'reason': 'sudo_attempt_failed',
-                                    'issue': (err or out)[:200],
-                                    'output': out[:100] if out else '',
-                                    'hint': 'Tried sudo, still failed',
-                                    'cwd': cwd
-                                }
-                                # continue to retry via AI below
-                        except Exception as e:
-                            self.append_text(f"[!] Sudo attempt exception: {e}\n", "error")
+                    # Permission problem: offer sudo, but never escalate unasked
+                    needs_sudo = failure_reason in ("password_required", "permission_denied") or (
+                        self._should_try_sudo(command) and "root" in (stdout + stderr).lower())
+                    if needs_sudo and self._confirm(f"Permission denied. Run this as administrator?\n\n{command}"):
+                        code, out, err, cwd = self._attempt_with_sudo(command, timeout=300)
+                        if out:
+                            self.append_text(f"{self._clean_shell_output(out)}\n", "info")
+                        if code == 0:
+                            self.append_text("[OK] Command succeeded with sudo\n", "success")
+                            self.status_label.config(text="Ready", fg='#6db783')
+                            self.is_processing = False
+                            self.retry_count = 0
+                            return
+                        self.append_text(f"[!] Sudo attempt failed: {err}\n", "error")
+                        failure_issue = err or out
+                        failure_hint = "Tried sudo, still failed"
                     
                     if AUTO_RETRY_ERRORS and self.retry_count < self.max_retries - 1:
                         self.retry_count += 1

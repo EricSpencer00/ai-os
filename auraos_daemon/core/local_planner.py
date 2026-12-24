@@ -160,9 +160,9 @@ Think step-by-step about what UI elements to interact with. Be concise."""
             match = re.search(r"\[.*\]", response_text, re.DOTALL)
             if match:
                 json_str = match.group(0)
-                actions = json.loads(json_str)
+                parsed = json.loads(json_str)
                 # Validate and clean actions
-                for action in actions:
+                for action in parsed:
                     if not isinstance(action, dict) or "action" not in action:
                         logger.warning(f"Invalid action format: {action}")
                         continue

@@ -5,6 +5,7 @@ macOS window and application automation
 import os
 import sys
 import json
+import shutil
 import subprocess
 import logging
 import time
@@ -33,7 +34,7 @@ else:
 try:
     import pyautogui
     PYAUTOGUI_AVAILABLE = True
-except ImportError:
+except (Exception, SystemExit):  # no DISPLAY -> KeyError/Xlib error, no tkinter -> SystemExit
     PYAUTOGUI_AVAILABLE = False
 
 
@@ -240,7 +241,12 @@ Window Manager Commands:
                     except subprocess.CalledProcessError as e:
                         return jsonify({"error": f"Failed to launch {app_name}: {e.stderr.decode()}"}), 500
         else:
-            return jsonify({"error": "Launch not implemented for this platform"}), 501
+            binary = shutil.which(app_name.strip().lower().replace(" ", "-"))
+            if not binary:
+                return jsonify({"error": f"Application not found: {app_name}"}), 404
+            subprocess.Popen([binary], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+            return jsonify({"output": f"Launched {app_name}"}), 200
     
     def _execute_close(self, script_data):
         """Close an application"""

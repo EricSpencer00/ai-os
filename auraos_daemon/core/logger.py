@@ -9,9 +9,11 @@ from logging.handlers import RotatingFileHandler
 import json
 from datetime import datetime
 
+from core.config import state_dir
+
 class AuraLogger:
     def __init__(self, config=None):
-        self.base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        self.base_dir = state_dir()
         
         # Default config values
         self.log_level = logging.INFO

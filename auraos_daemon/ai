@@ -1,71 +1,146 @@
-#!/bin/bash
-# ai: AuraOS CLI for /ai endpoint (unified chat + task)
-# Usage: ai <prompt>
+#!/usr/bin/env python3
+"""ai: ask AuraOS to do something from your shell.
 
-API_URL="http://localhost:5050"
+  ai list the five largest files here     one request
+  ai                                      interactive shell
 
-if ! command -v jq >/dev/null 2>&1; then
-  echo "[ai] Error: jq is required but not installed."
-  exit 3
-fi
+Needs only the Python standard library and a running daemon.
+"""
+import argparse
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
 
-if [ $# -eq 0 ]; then
-  echo "Usage: ai <prompt>"
-  exit 1
-fi
+DEFAULT_URL = f"http://localhost:{os.environ.get('AURAOS_PORT', '5050')}"
 
-PROMPT="$*"
 
-# Install the ai CLI to /usr/local/bin if not already present
-if [ ! -f /usr/local/bin/ai ]; then
-  echo "[ai installer] Installing ai CLI to /usr/local/bin..."
-  cp "$(dirname "$0")/ai" /usr/local/bin/ai
-  chmod +x /usr/local/bin/ai
-  echo "[ai installer] Installed. You can now use: ai <prompt>"
-fi
+class DaemonError(Exception):
+    pass
 
-# Unified AI endpoint: handles both chat and task
-RESPONSE=$(curl -s -X POST "$API_URL/ai" \
-  -H "Content-Type: application/json" \
-  -d '{"input": '"$(printf '%s' "$PROMPT" | jq -R .)"'}')
 
-TYPE=$(echo "$RESPONSE" | jq -r .type)
+def post(url, path, payload):
+    """POST JSON to the daemon. Returns (http_status, body)."""
+    request = urllib.request.Request(
+        url.rstrip("/") + path, data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json"})
+    # The daemon is local: never send requests through an HTTP proxy.
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(request, timeout=600) as response:
+            status, raw = response.status, response.read()
+    except urllib.error.HTTPError as e:
+        status, raw = e.code, e.read()
+    except OSError as e:
+        raise DaemonError(f"cannot reach the daemon at {url} ({getattr(e, 'reason', e)}).\n"
+                          "Start it with: ./auraos.sh daemon")
+    try:
+        return status, json.loads(raw)
+    except ValueError:
+        raise DaemonError(f"unexpected reply from {url} (HTTP {status})")
 
-if [ "$TYPE" = "chat" ]; then
-  ANSWER=$(echo "$RESPONSE" | jq -r .response)
-  echo "[ai] Chat Response:"
-  echo "$ANSWER"
-  exit 0
-fi
 
-# If not chat, treat as script task
-SCRIPT=$(echo "$RESPONSE" | jq -r .script)
-SCRIPT_TYPE=$(echo "$RESPONSE" | jq -r .script_type)
+def ask_yes_no(question):
+    if not sys.stdin.isatty():
+        return False
+    try:
+        return input(f"{question} [y/N] ").strip().lower() in ("y", "yes")
+    except EOFError:
+        return False
 
-if [ "$SCRIPT" = "null" ] || [ -z "$SCRIPT" ]; then
-  echo "[ai] Error: No script generated."
-  echo "$RESPONSE"
-  exit 2
-fi
 
-echo "[ai] Generated $SCRIPT_TYPE script:"
-echo "----------------------"
-echo "$SCRIPT"
-echo "----------------------"
+def handle(text, args):
+    """Run one request. Returns a process exit code."""
+    status, reply = post(args.url, "/ai", {"input": text, "context": {"cwd": os.getcwd()}})
+    if status >= 400:
+        print(f"[ai] Error: {reply.get('error', reply)}", file=sys.stderr)
+        return 2
+    script, kind = reply["script"], reply["script_type"]
+    if kind in ("chat", "info"):
+        print(script)
+        return 0
 
-# 2. Execute the script
-EXEC_RESPONSE=$(curl -s -X POST "$API_URL/execute_script" \
-  -H "Content-Type: application/json" \
-  -d '{"script": '"$(printf '%s' "$SCRIPT" | jq -Rs .)"', "context": {}}')
+    print("[ai] $ " + script.replace("\n", "\n       "), file=sys.stderr)
+    if args.dry_run:
+        if reply.get("safety", "allow") != "allow":
+            print(f"[ai] Safety: {reply['safety']} ({reply['safety_reason']})", file=sys.stderr)
+        return 0
 
-STATUS=$(echo "$EXEC_RESPONSE" | jq -r .status)
-OUTPUT=$(echo "$EXEC_RESPONSE" | jq -r .output)
-ERROR_OUTPUT=$(echo "$EXEC_RESPONSE" | jq -r .error_output)
+    # Plugins such as vm_manager put their parameters next to the script.
+    context = {k: v for k, v in reply.items() if k not in ("script", "script_type")}
+    context.update(cwd=os.getcwd(), intent=text, confirmed=args.yes)
+    payload = {"script": script, "script_type": kind, "context": context}
+    status, result = post(args.url, "/execute_script", payload)
+    if result.get("status") == "needs_confirmation":
+        print(f"[ai] {result['error']}", file=sys.stderr)
+        # Confirm exactly the script the daemon says it would run.
+        if result["script"] != script:
+            print("[ai] $ " + result["script"], file=sys.stderr)
+        if not ask_yes_no("[ai] Run it?"):
+            print("[ai] Not run.", file=sys.stderr)
+            return 3
+        payload["script"] = result["script"]
+        context["confirmed"] = True
+        status, result = post(args.url, "/execute_script", payload)
 
-if [ "$STATUS" = "success" ]; then
-  echo "[ai] Output:"
-  echo "$OUTPUT"
-else
-  echo "[ai] Error Output:"
-  echo "$ERROR_OUTPUT"
-fi
+    attempts = result.get("attempts", [])
+    for previous, retry in zip(attempts, attempts[1:]):
+        print(f"[ai] Failed: {previous['error_output'].strip() or 'exit code %s' % previous['return_code']}\n"
+              f"[ai] Retrying with: {retry['script']}", file=sys.stderr)
+    if result.get("output"):
+        print(result["output"], end="" if result["output"].endswith("\n") else "\n")
+    if result.get("status") == "success":
+        if result.get("error_output"):
+            print(result["error_output"].rstrip(), file=sys.stderr)
+        return 0
+    message = result.get("error") or result.get("error_output") or f"exit code {result.get('return_code')}"
+    print(f"[ai] {result.get('status', 'error')}: {message.strip()}", file=sys.stderr)
+    return 3 if result.get("status") == "blocked" else 1
+
+
+def shell(args):
+    print("AuraOS shell. Say what you want done; 'cd DIR' changes directory, 'exit' leaves.")
+    while True:
+        try:
+            line = input(f"ai {os.getcwd()}> ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print()
+            return 0
+        if line in ("exit", "quit"):
+            return 0
+        if not line:
+            continue
+        # Each script runs in its own process, so cd has to happen here.
+        if line == "cd" or (line.startswith("cd ") and len(line.split()) == 2):
+            try:
+                os.chdir(os.path.expanduser(line[2:].strip() or "~"))
+            except OSError as e:
+                print(f"[ai] {e}", file=sys.stderr)
+            continue
+        try:
+            handle(line, args)
+        except DaemonError as e:
+            print(f"[ai] Error: {e}", file=sys.stderr)
+        except KeyboardInterrupt:
+            print("\n[ai] Stopped waiting. The script may still be running in the daemon.", file=sys.stderr)
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="ai", description="Ask AuraOS to do something.")
+    parser.add_argument("request", nargs=argparse.REMAINDER, help="what to do; omit for an interactive shell")
+    parser.add_argument("-n", "--dry-run", action="store_true", help="show the script without running it")
+    parser.add_argument("-y", "--yes", action="store_true", help="do not ask before scripts that need confirmation")
+    parser.add_argument("--url", default=os.environ.get("AURAOS_URL", DEFAULT_URL), help="daemon URL")
+    args = parser.parse_args()
+    if not args.request:
+        return shell(args)
+    try:
+        return handle(" ".join(args.request), args)
+    except DaemonError as e:
+        print(f"[ai] Error: {e}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

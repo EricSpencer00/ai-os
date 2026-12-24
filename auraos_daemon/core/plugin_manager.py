@@ -1,12 +1,27 @@
 """
-Plugin manager for AuraOS Autonomous AI Daemon v8
-Discovers, loads, and manages plugins/tools.
+Plugin manager for the AuraOS daemon: discovers plugins and runs their scripts.
 """
 import importlib
-import os
 import logging
-import re
-from flask import request, jsonify
+import os
+
+from flask import jsonify, make_response
+
+from core.security import BLOCK, check_script
+
+# Which plugin runs each script type. Unlisted types are refused: vm_manager
+# would otherwise run them as plain shell without the safety check.
+SCRIPT_TYPE_PLUGINS = {
+    "shell": "shell",
+    "selenium": "selenium_automation",
+    "window_manager": "window_manager",
+    "vm_start": "vm_manager",
+    "vm_stop": "vm_manager",
+    "vm_execute": "vm_manager",
+    "vm_bootstrap": "vm_manager",
+    "vm_get_user_data": "vm_manager",
+}
+
 
 class PluginManager:
     def __init__(self, config):
@@ -16,81 +31,46 @@ class PluginManager:
         self._discover_plugins()
 
     def _discover_plugins(self):
-        """Discover and load all plugins in the plugins directory"""
-        for fname in os.listdir(self.plugins_dir):
-            if fname.endswith('.py') and fname != '__init__.py':
-                plugin_name = fname[:-3]
-                try:
-                    module = importlib.import_module(f'plugins.{plugin_name}')
-                    if hasattr(module, 'Plugin'):
-                        self.plugins[plugin_name] = module.Plugin()
-                        logging.info(f"Loaded plugin: {plugin_name}")
-                except Exception as e:
-                    logging.error(f"Failed to load plugin {plugin_name}: {e}")
+        """Load every enabled plugin that is not loaded yet"""
+        settings = self.config.get("PLUGINS", {})
+        for fname in sorted(os.listdir(self.plugins_dir)):
+            name = fname[:-3]
+            if not fname.endswith('.py') or fname == '__init__.py' or name in self.plugins:
+                continue
+            if not settings.get(name, {}).get("enabled", True):
+                logging.info(f"Plugin disabled in config: {name}")
+                continue
+            try:
+                module = importlib.import_module(f'plugins.{name}')
+                if hasattr(module, 'Plugin'):
+                    self.plugins[name] = module.Plugin()
+                    logging.info(f"Loaded plugin: {name}")
+            except Exception as e:
+                # Plugins have optional dependencies; the daemon runs without them.
+                logging.warning(f"Plugin {name} is unavailable: {e}")
 
     def get_plugin(self, name):
         """Get a plugin by name"""
         return self.plugins.get(name)
 
-    def handle_execute_script(self):
-        """Handle the execute_script endpoint request"""
-        data = request.get_json(force=True)
-        script = data.get("script")
-        context = data.get("context", {})
-        
-        # Log the execution request
-        intent = context.get('intent', 'Unknown intent') if context else 'Unknown intent'
-        logging.info(f"Executing script for intent: {intent[:50]}{'...' if len(intent) > 50 else ''}")
-        
-        # Use a plugin (e.g., shell or python) to execute the script
-        plugin = self.get_plugin('shell')
+    def execute(self, script, script_type="shell", context=None):
+        """Run a script with the plugin that produced it."""
+        if not script:
+            return jsonify({"status": "error", "error": "No script provided."}), 400
+        if script_type in ("chat", "info"):
+            return jsonify({"status": "error", "error": f"'{script_type}' replies are not executable."}), 400
+        plugin = self.get_plugin(SCRIPT_TYPE_PLUGINS.get(script_type))
         if not plugin:
-            return jsonify({"error": "Shell plugin not found."}), 500
-        
-        # Execute the script
+            return jsonify({"status": "error", "error": f"No plugin can run '{script_type}' scripts."}), 400
+        if script_type == "vm_execute" and check_script((context or {}).get("vm_command")).level == BLOCK:
+            return jsonify({"status": "blocked", "error": "Blocked for safety."}), 403
         try:
-            response = plugin.execute(script, context)
-            
-            # Handle different response types
-            if isinstance(response, tuple) and len(response) == 2:
-                # Response is (jsonify_obj, status_code)
-                resp_obj, status_code = response
-                
-                # Handle jsonify response objects
-                if hasattr(resp_obj, 'get_json'):
-                    resp_data = resp_obj.get_json()
-                    
-                    # Format successful responses
-                    if status_code == 200 and 'output' in resp_data:
-                        output = resp_data.get('output', '').strip()
-                        if output:
-                            logging.info(f"Script execution successful: {output[:100]}{'...' if len(output) > 100 else ''}")
-                            
-                            # Look for file output patterns
-                            file_match = re.search(r'(\S+\.\w+):\s*(.*)', output)
-                            if file_match:
-                                file_name = file_match.group(1)
-                                file_content = file_match.group(2).strip()
-                                resp_data['formatted_output'] = f"Created file: {file_name}\nContent: {file_content}"
-                            else:
-                                resp_data['formatted_output'] = output
-                            
-                            return jsonify(resp_data), status_code
-                    
-                    # Format error responses
-                    elif status_code != 200 and 'error' in resp_data:
-                        error = resp_data.get('error', '')
-                        logging.warning(f"Script execution failed: {error[:100]}{'...' if len(error) > 100 else ''}")
-                
-                # Return the original response tuple
-                return response
-            else:
-                # It's a direct response object
-                return response
-                
+            response = make_response(plugin.execute(script, {**(context or {}), "script_type": script_type}))
+            body = response.get_json(silent=True)
+            if isinstance(body, dict) and "status" not in body:
+                body["status"] = "success" if response.status_code < 400 else "error"
+                return jsonify(body), response.status_code
+            return response
         except Exception as e:
-            logging.error(f"Error executing script: {str(e)}")
-            return jsonify({
-                "error": f"Error executing script: {str(e)}",
-                "status": "error"
-            }), 500
+            logging.exception("Script execution failed")
+            return jsonify({"status": "error", "error": f"Error executing script: {e}"}), 500

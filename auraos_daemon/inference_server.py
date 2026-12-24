@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
 """
 AuraOS Unified Inference Server
-Serves both llava:13b (via Ollama) and microsoft/Fara-7B (via Hugging Face Transformers)
-Exposes REST API on localhost:8081 compatible with GUI Agent expectations.
+Serves a vision model and a text model from Ollama, or a Hugging Face
+Transformers text model. Exposes a REST API on port 8081 for the terminal,
+the GUI agent and screen automation.
+
+Environment: OLLAMA_URL, AURAOS_VISION_MODEL, AURAOS_TEXT_MODEL,
+AURAOS_INFERENCE_BACKEND, AURAOS_INFERENCE_HOST, AURAOS_INFERENCE_PORT.
 """
 
 import os
@@ -33,6 +37,12 @@ app = Flask(__name__)
 # Configuration
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434")
 HF_MODEL = os.environ.get("AURAOS_HF_MODEL", "microsoft/Fara-7B")
+VISION_MODEL = os.environ.get("AURAOS_VISION_MODEL", "llava:13b")
+TEXT_MODEL = os.environ.get("AURAOS_TEXT_MODEL") or os.environ.get("OLLAMA_MODEL", "gemma:2b")
+# The VM reaches this server through the host's bridge address, so it listens on
+# all interfaces by default. Set AURAOS_INFERENCE_HOST=127.0.0.1 without a VM.
+HOST = os.environ.get("AURAOS_INFERENCE_HOST", "0.0.0.0")
+PORT = int(os.environ.get("AURAOS_INFERENCE_PORT", "8081"))
 INFERENCE_BACKEND = os.environ.get("AURAOS_INFERENCE_BACKEND", "auto")  # auto, ollama, or transformers
 DEVICE = os.environ.get("AURAOS_DEVICE", "auto")  # auto, cuda, cpu
 
@@ -45,21 +55,30 @@ model_loaded = False
 
 class OllamaBackend:
     """Inference via local Ollama service"""
-    def __init__(self, ollama_url: str = "http://localhost:11434", model: str = "llava:13b"):
+    def __init__(self, ollama_url: str = "http://localhost:11434",
+                 vision_model: str = VISION_MODEL, text_model: str = TEXT_MODEL):
         self.ollama_url = ollama_url
-        self.model = model
-        self.name = f"Ollama({model})"
+        self.vision_model = vision_model
+        self.text_model = text_model
+        self.name = f"Ollama(vision={vision_model}, text={text_model})"
         
-    def is_available(self) -> bool:
-        """Check if Ollama is reachable"""
+    def installed_models(self) -> list:
+        """Names of installed models; empty if Ollama is unreachable"""
         try:
             resp = requests.get(f"{self.ollama_url}/api/tags", timeout=3)
-            if resp.status_code == 200:
-                tags = resp.json().get("models", [])
-                return any(m.get("name", "").startswith(self.model.split(":")[0]) for m in tags)
+            resp.raise_for_status()
+            return [m.get("name", "") for m in resp.json().get("models", [])]
         except Exception as e:
             logger.warning(f"Ollama check failed: {e}")
-        return False
+            return []
+
+    def has_model(self, model: str) -> bool:
+        names = self.installed_models()
+        return model in names or f"{model}:latest" in names
+
+    def is_available(self) -> bool:
+        """True if at least one of the configured models is installed"""
+        return self.has_model(self.vision_model) or self.has_model(self.text_model)
     
     def generate(self, prompt: str, images: Optional[list] = None, **kwargs) -> str:
         """Generate text from prompt and optional images"""
@@ -67,7 +86,7 @@ class OllamaBackend:
             if images:
                 # Vision task
                 payload = {
-                    "model": self.model,
+                    "model": self.vision_model,
                     "prompt": prompt,
                     "stream": False,
                     "images": images,
@@ -75,9 +94,10 @@ class OllamaBackend:
                 }
                 url = f"{self.ollama_url}/api/generate"
             else:
-                # Text-only
+                # Text-only. LLaVA can answer too, if it is all that is installed.
+                model = self.text_model if self.has_model(self.text_model) else self.vision_model
                 payload = {
-                    "model": self.model,
+                    "model": model,
                     "prompt": prompt,
                     "stream": False
                 }
@@ -108,11 +128,9 @@ class OllamaBackend:
                 
                 return response
             else:
-                logger.error(f"Ollama error: {resp.status_code} {resp.text}")
-                return ""
-        except Exception as e:
-            logger.error(f"Ollama generate failed: {e}")
-            return ""
+                raise RuntimeError(f"Ollama error {resp.status_code}: {resp.text[:200]}")
+        except requests.RequestException as e:
+            raise RuntimeError(f"Ollama request failed: {e}") from e
 
 
 class TransformersBackend:
@@ -176,9 +194,9 @@ def select_backend() -> Optional[Any]:
     if backend == "auto":
         # Try Ollama first (simpler, often already running)
         logger.info("Attempting auto-detection: trying Ollama first...")
-        ollama_backend = OllamaBackend(OLLAMA_URL, "llava:13b")
+        ollama_backend = OllamaBackend(OLLAMA_URL)
         if ollama_backend.is_available():
-            logger.info(f"✓ Using Ollama backend: llava:13b")
+            logger.info(f"✓ Using backend: {ollama_backend.name}")
             inference_backend = ollama_backend
             model_loaded = True
             return ollama_backend
@@ -198,7 +216,7 @@ def select_backend() -> Optional[Any]:
     
     elif backend == "ollama":
         logger.info(f"Forcing Ollama backend...")
-        ollama_backend = OllamaBackend(OLLAMA_URL, "llava:13b")
+        ollama_backend = OllamaBackend(OLLAMA_URL)
         if ollama_backend.is_available():
             inference_backend = ollama_backend
             model_loaded = True
@@ -232,18 +250,16 @@ def health():
 
 @app.route('/models', methods=['GET'])
 def list_models():
-    """List available models"""
+    """List configured models and whether each one is usable"""
+    ollama = inference_backend if isinstance(inference_backend, OllamaBackend) else OllamaBackend(OLLAMA_URL)
     return jsonify({
         "backends": {
             "ollama": {
-                "available": True,
-                "model": "llava:13b",
-                "type": "vision"
+                "vision": {"model": ollama.vision_model, "available": ollama.has_model(ollama.vision_model)},
+                "text": {"model": ollama.text_model, "available": ollama.has_model(ollama.text_model)}
             },
             "transformers": {
-                "available": True,
-                "model": HF_MODEL,
-                "type": "text"
+                "text": {"model": HF_MODEL, "available": isinstance(inference_backend, TransformersBackend)}
             }
         },
         "current": inference_backend.name if inference_backend else "none"
@@ -270,8 +286,10 @@ def generate():
         "status": "success" | "error"
     }
     """
-    if not inference_backend:
-        return jsonify({"status": "error", "error": "No backend initialized"}), 503
+    # Look again, so starting Ollama after this server works without a restart.
+    if not inference_backend and not select_backend():
+        return jsonify({"status": "error", "error": (
+            f"No model available. Start Ollama and run: ollama pull {TEXT_MODEL}; ollama pull {VISION_MODEL}")}), 503
     
     if not model_loaded:
         return jsonify({"status": "error", "error": "Model still loading"}), 503
@@ -322,8 +340,10 @@ def ask():
         "actions": [...] if parse_json
     }
     """
-    if not inference_backend:
-        return jsonify({"status": "error", "error": "No backend initialized"}), 503
+    # Look again, so starting Ollama after this server works without a restart.
+    if not inference_backend and not select_backend():
+        return jsonify({"status": "error", "error": (
+            f"No model available. Start Ollama and run: ollama pull {TEXT_MODEL}; ollama pull {VISION_MODEL}")}), 503
     
     if not model_loaded:
         return jsonify({"status": "error", "error": "Model still loading"}), 503
@@ -381,9 +401,9 @@ def startup_check():
 if __name__ == '__main__':
     startup_check()
     
-    logger.info("Starting Flask app on 0.0.0.0:8081...")
+    logger.info(f"Starting Flask app on {HOST}:{PORT}...")
     try:
-        app.run(host='0.0.0.0', port=8081, debug=False, use_reloader=False, threaded=True)
+        app.run(host=HOST, port=PORT, debug=False, use_reloader=False, threaded=True)
     except KeyboardInterrupt:
         logger.info("Shutting down.")
         sys.exit(0)

@@ -4,6 +4,7 @@ Maps specific intents directly to pre-built commands
 """
 import os
 import re
+import shlex
 import logging
 
 class IntentMapper:
@@ -15,13 +16,9 @@ class IntentMapper:
     def _load_mappings(self):
         """Load the intent to command mappings"""
         return {
-            # Web-related intents
-            
-            # System-related intents
-            r"(?i).*\b(system|cpu|memory|disk)\s+.*\b(info|information|status|usage)\b.*": "system/info.sh",
-            
-            # File-related intents
-            r"(?i).*\b(list|find|search)\s+.*\b(files|folders|directories)\b.*": "file/list.sh",
+            # Only map intents a command answers exactly; everything else goes
+            # to the LLM.
+            r"(?i)^\W*(show|get|print|display|give me)?\s*(me\s+)?(the\s+|my\s+)?(system|os)\s+(info|information)\W*$": "system/info.py",
         }
         
     def get_command_for_intent(self, intent):
@@ -32,15 +29,14 @@ class IntentMapper:
             intent: The user's natural language intent
             
         Returns:
-            str: Path to the command script if found, None otherwise
+            str: Shell command that runs it, if found, None otherwise
         """
         for pattern, command_path in self.mappings.items():
             if re.match(pattern, intent):
                 full_path = os.path.join(self.commands_dir, command_path)
                 if os.path.exists(full_path):
                     logging.info(f"Found pre-built command for intent: {intent[:50]}...")
-                    with open(full_path, 'r') as f:
-                        return f.read()
+                    return f"python3 {shlex.quote(full_path)}"
                 else:
                     logging.warning(f"Mapped command not found: {full_path}")
         
